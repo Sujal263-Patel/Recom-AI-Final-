@@ -20,3 +20,10 @@ server/server/
 
 # Debug output written by reference_data/extract.py (contains extracted invoice data)
 reference_data/raw_response.txt
+
+# Report and document files
+docs/*.pdf
+*.docx
+*.doc
+~$*
+

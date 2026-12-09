@@ -10,6 +10,7 @@ from app.api.deps import ensure_client_scope, get_current_user, scoped_client_id
 from app.db.models import FraudAlert, Invoice, ReconciliationJob, User, Upload
 from app.db.session import get_db
 from app.core.timeutil import iso_utc, utcnow
+from app.services.itc import itc_decision
 from app.services.ml import run_fraud_detection
 from app.services.parsing import derive_tax_period
 
@@ -287,6 +288,7 @@ def serialize_alert(alert: FraudAlert, db: Session | None = None) -> dict:
         else "Rule Engine" if source_tags == ["rule_engine"]
         else "ML Model"
     )
+    inv = None
     inv_no = None
     batch_file = None
     reup_status = alert.reupload_status or ""
@@ -332,5 +334,6 @@ def serialize_alert(alert: FraudAlert, db: Session | None = None) -> dict:
         "reuploadedFileName": reup_file,
         "reuploadedAt": reup_at,
         "isReupload": reup_status == "reuploaded",
+        "itcDecision": itc_decision(db, inv) if (db and inv) else None,
         "createdAt": iso_utc(alert.created_at),
     }

@@ -198,6 +198,65 @@ export default function ClientDashboard({ user, dark, setDark, onLogout }: Clien
 
   const [myInvoices, setMyInvoices] = useState<any[]>([]);
   const [myAlerts, setMyAlerts] = useState<any[]>([]);
+  const [reconMonthFilter, setReconMonthFilter] = useState<string>("ALL");
+  const [reconStatusFilter, setReconStatusFilter] = useState<string>("ALL");
+  const [reconSearch, setReconSearch] = useState<string>("");
+
+  const getInvoicePeriodKey = (inv: any): string => {
+    const rawPeriod = inv.taxPeriod || inv.tax_period || "";
+    if (rawPeriod) {
+      const mm = periodToMmYyyy(rawPeriod);
+      if (mm) return mm;
+    }
+    const rawDate = inv.invoiceDate || inv.invoice_date || inv.date || "";
+    if (rawDate) {
+      const parsed = parseMonthYear(String(rawDate));
+      if (parsed) return `${String(parsed.month).padStart(2, "0")}-${parsed.year}`;
+    }
+    return "";
+  };
+
+  const reconMonthOptions = useMemo(() => {
+    const set = new Set<string>();
+    myInvoices.forEach((inv) => {
+      const p = getInvoicePeriodKey(inv);
+      if (p) set.add(p);
+    });
+    return Array.from(set).sort((a, b) => {
+      const pa = parseMonthYear(a);
+      const pb = parseMonthYear(b);
+      if (pa && pb) return pa.year !== pb.year ? pa.year - pb.year : pa.month - pb.month;
+      return a.localeCompare(b);
+    });
+  }, [myInvoices]);
+
+  const filteredReconInvoices = useMemo(() => {
+    const q = reconSearch.trim().toLowerCase();
+    return myInvoices.filter((inv) => {
+      if (reconMonthFilter !== "ALL") {
+        const p = getInvoicePeriodKey(inv);
+        if (!p || !periodsMatch(p, reconMonthFilter)) return false;
+      }
+      if (reconStatusFilter !== "ALL") {
+        const st = (inv.status || "").toLowerCase();
+        const itcSt = (inv.itc?.status || "").toLowerCase();
+        const reupSt = (inv.reuploadStatus || inv.reupload_status || "").toLowerCase();
+        if (reconStatusFilter === "itc_approved" && itcSt !== "approved") return false;
+        if (reconStatusFilter === "itc_rejected" && itcSt !== "rejected") return false;
+        if (reconStatusFilter === "reupload_requested" && reupSt !== "requested") return false;
+        if (reconStatusFilter === "matched" && st !== "matched") return false;
+        if (reconStatusFilter === "mismatch" && st !== "mismatch") return false;
+        if (reconStatusFilter === "pending" && st !== "pending") return false;
+        if (reconStatusFilter === "missing" && !st.includes("missing")) return false;
+      }
+      if (q) {
+        const invNo = (inv.invoiceNo || inv.invoice_no || inv.id || "").toLowerCase();
+        const supp = (inv.supplier || "").toLowerCase();
+        if (!invNo.includes(q) && !supp.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [myInvoices, reconMonthFilter, reconStatusFilter, reconSearch]);
 
   // ── Category metadata helpers ─────────────────────────────────────────────
   const CATEGORY_META: Record<string, { label: string; emoji: string; accent: string; badgeCls: string }> = {
@@ -577,6 +636,15 @@ export default function ClientDashboard({ user, dark, setDark, onLogout }: Clien
     }
   };
 
+  const handleFilesSelected = (files: File[]) => {
+    if (!files || files.length === 0) return;
+    if (files.length === 1) {
+      handleFileSelected(files[0]);
+      return;
+    }
+    uploadMultipleDocuments(files);
+  };
+
   const handleFileSelected = (file: File) => {
     if (false && needsCaSelection) {
       setUploadStatus("Please select your Tax Officer before uploading documents.");
@@ -601,20 +669,9 @@ export default function ClientDashboard({ user, dark, setDark, onLogout }: Clien
     uploadDocument(file);
   };
 
-  const uploadDocument = async (file: File, overwriteUploadId?: string) => {
-    if (false && needsCaSelection) {
-      setUploadStatus("Please select your Tax Officer before uploading documents.");
-      return;
-    }
+  const uploadSingleFileToApi = async (file: File, overwriteUploadId?: string) => {
     const cat = uploadCategory;
-    const catLabel = getCategoryLabel(cat);
-    // GSTR-2B files go to the gstr parsing pipeline; everything else is books.
     const source = cat === "gstr_2b" ? "gstr" : "books";
-    setIsUploading(true);
-    setUploadingFileName(file.name);
-    setUploadProgress(5);
-    setUploadProgressText(`Initializing ${catLabel} upload for ${file.name}...`);
-    setUploadStatus(`Uploading ${file.name} as ${catLabel}...`);
 
     if (overwriteUploadId) {
       try {
@@ -626,6 +683,78 @@ export default function ClientDashboard({ user, dark, setDark, onLogout }: Clien
         console.warn("[upload overwrite] delete existing upload notice:", delErr);
       }
     }
+
+    const docTypeEnum = CATEGORY_TO_DOC_TYPE[cat] || "TAX_INVOICE";
+    const formData = new FormData();
+    formData.append("source", source);
+    formData.append("category", cat);
+    formData.append("document_type", docTypeEnum);
+    formData.append("fileType", docTypeEnum);
+    formData.append("gstin", uploadGstin.trim());
+    formData.append("financial_year", uploadFY);
+    formData.append("tax_periods", JSON.stringify(uploadPeriods));
+    formData.append("tax_period", uploadPeriods.join(", "));
+    formData.append("file", file);
+
+    await apiRequest<{ upload: { fileName: string; status: string } }>("/api/ingestion/upload", {
+      method: "POST",
+      auth: true,
+      body: formData,
+    });
+  };
+
+  const uploadMultipleDocuments = async (files: File[]) => {
+    const catLabel = getCategoryLabel(uploadCategory);
+    setIsUploading(true);
+    setUploadProgress(5);
+    setUploadStatus(`Uploading ${files.length} ${catLabel} files...`);
+
+    const succeeded: string[] = [];
+    const failed: string[] = [];
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      setUploadingFileName(`${file.name} (${i + 1} of ${files.length})`);
+      setUploadProgress(Math.max(5, Math.round((i / files.length) * 100)));
+      setUploadProgressText(`Uploading ${i + 1} of ${files.length}: ${file.name}...`);
+      try {
+        await uploadSingleFileToApi(file);
+        succeeded.push(file.name);
+      } catch {
+        failed.push(file.name);
+      }
+      setUploadProgress(Math.round(((i + 1) / files.length) * 100));
+    }
+
+    fetchClientData();
+
+    if (failed.length === 0) {
+      setUploadProgress(100);
+      setUploadProgressText(`100% Complete! ${succeeded.length} ${catLabel} files sent to your Tax Officer.`);
+      setUploadStatus(`${succeeded.length} files sent to your Tax Officer categorized as "${catLabel}". They will appear here once your Tax Officer shares them.`);
+    } else {
+      setUploadProgressText(`Completed: ${succeeded.length} uploaded, ${failed.length} failed.`);
+      setUploadStatus(`Uploaded ${succeeded.length} of ${files.length} files. Failed: ${failed.join(", ")}`);
+    }
+
+    setTimeout(() => {
+      setIsUploading(false);
+      setUploadProgress(0);
+    }, 4000);
+  };
+
+  const uploadDocument = async (file: File, overwriteUploadId?: string) => {
+    if (false && needsCaSelection) {
+      setUploadStatus("Please select your Tax Officer before uploading documents.");
+      return;
+    }
+    const cat = uploadCategory;
+    const catLabel = getCategoryLabel(cat);
+    setIsUploading(true);
+    setUploadingFileName(file.name);
+    setUploadProgress(5);
+    setUploadProgressText(`Initializing ${catLabel} upload for ${file.name}...`);
+    setUploadStatus(`Uploading ${file.name} as ${catLabel}...`);
 
     const interval = setInterval(() => {
       setUploadProgress(prev => {
@@ -646,23 +775,7 @@ export default function ClientDashboard({ user, dark, setDark, onLogout }: Clien
     }, 200);
 
     try {
-      const docTypeEnum = CATEGORY_TO_DOC_TYPE[cat] || "TAX_INVOICE";
-      const formData = new FormData();
-      formData.append("source", source);
-      formData.append("category", cat);
-      formData.append("document_type", docTypeEnum);
-      formData.append("fileType", docTypeEnum);
-      formData.append("gstin", uploadGstin.trim());
-      formData.append("financial_year", uploadFY);
-      formData.append("tax_periods", JSON.stringify(uploadPeriods));
-      formData.append("tax_period", uploadPeriods.join(", "));
-      formData.append("file", file);
-
-      await apiRequest<{ upload: { fileName: string; status: string } }>("/api/ingestion/upload", {
-        method: "POST",
-        auth: true,
-        body: formData,
-      });
+      await uploadSingleFileToApi(file, overwriteUploadId);
 
       clearInterval(interval);
       setUploadProgress(100);
@@ -1790,7 +1903,7 @@ export default function ClientDashboard({ user, dark, setDark, onLogout }: Clien
                           <div>
                             <div className="text-sm font-semibold">Upload {meta.label}</div>
                             <div className="text-[11px] text-muted-foreground mt-0.5">
-                              {isGstr ? "JSON export from GST portal · " : "PDF, JSON, CSV, XLS, XLSX or image · "}up to 50 MB
+                              {isGstr ? "JSON export from GST portal · " : "PDF, JSON, CSV, XLS, XLSX or image · "}select one or multiple files · up to 50 MB
                             </div>
                             <div className="mt-2">
                               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-mono font-semibold bg-muted/60 border border-border text-foreground">
@@ -1810,11 +1923,12 @@ export default function ClientDashboard({ user, dark, setDark, onLogout }: Clien
                             <input
                               ref={fileInputRef}
                               type="file"
+                              multiple
                               className="hidden"
                               accept=".csv,.json,.pdf,.xls,.xlsx,.png,.jpg,.jpeg,.webp"
                               onChange={e => {
-                                const file = e.target.files?.[0];
-                                if (file) handleFileSelected(file);
+                                const files = Array.from(e.target.files || []);
+                                if (files.length > 0) handleFilesSelected(files);
                                 e.currentTarget.value = "";
                               }}
                             />
@@ -1822,21 +1936,22 @@ export default function ClientDashboard({ user, dark, setDark, onLogout }: Clien
                             <input
                               ref={gstInputRef}
                               type="file"
+                              multiple
                               className="hidden"
                               accept=".json,.csv"
                               onChange={e => {
-                                const file = e.target.files?.[0];
-                                if (file) handleFileSelected(file);
+                                const files = Array.from(e.target.files || []);
+                                if (files.length > 0) handleFilesSelected(files);
                                 e.currentTarget.value = "";
                               }}
                             />
                             <button
                               type="button"
-                              disabled={!canUpload}
+                              disabled={!canUpload || isUploading}
                               onClick={() => (isGstr ? gstInputRef : fileInputRef).current?.click()}
                               className={`text-xs font-semibold px-4 py-2 rounded transition-colors shadow-sm disabled:opacity-50 disabled:cursor-not-allowed ${BTN_CLS[uploadCategory] ?? "bg-primary text-primary-foreground"}`}
                             >
-                              Browse {meta.label} File
+                              Browse {meta.label} File(s)
                             </button>
                           </div>
                           {uploadStatus && !isUploading && <div className="text-xs text-amber-600 dark:text-amber-400 pt-1">{uploadStatus}</div>}
@@ -2224,6 +2339,74 @@ export default function ClientDashboard({ user, dark, setDark, onLogout }: Clien
                   </button>
                 </div>
 
+                {/* Filter Bar: Month & Status */}
+                <div className="bg-card border border-border rounded-xl p-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="flex items-center gap-1.5 text-xs">
+                      <Calendar size={13} className="text-muted-foreground" />
+                      <span className="text-muted-foreground font-medium">Month:</span>
+                      <select
+                        value={reconMonthFilter}
+                        onChange={(e) => setReconMonthFilter(e.target.value)}
+                        className="bg-background border border-border rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:border-primary"
+                      >
+                        <option value="ALL">All Months</option>
+                        {reconMonthOptions.map((m) => (
+                          <option key={m} value={m}>
+                            {normalizePeriod(m) || m}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 text-xs">
+                      <span className="text-muted-foreground font-medium">Status:</span>
+                      <select
+                        value={reconStatusFilter}
+                        onChange={(e) => setReconStatusFilter(e.target.value)}
+                        className="bg-background border border-border rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:border-primary"
+                      >
+                        <option value="ALL">All Statuses</option>
+                        <option value="matched">Matched</option>
+                        <option value="mismatch">Mismatch</option>
+                        <option value="pending">Pending</option>
+                        <option value="missing">Missing in GSTR-2B / Books</option>
+                        <option value="itc_approved">ITC Approved</option>
+                        <option value="itc_rejected">ITC Rejected</option>
+                        <option value="reupload_requested">Re-upload Requested</option>
+                      </select>
+                    </div>
+
+                    <input
+                      type="text"
+                      value={reconSearch}
+                      onChange={(e) => setReconSearch(e.target.value)}
+                      placeholder="Search invoice no. or supplier..."
+                      className="bg-background border border-border rounded-lg px-2.5 py-1.5 text-xs w-52 focus:outline-none focus:border-primary"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                    <span>
+                      Showing <strong className="text-foreground">{filteredReconInvoices.length}</strong> of{" "}
+                      <strong className="text-foreground">{myInvoices.length}</strong> invoices
+                    </span>
+                    {(reconMonthFilter !== "ALL" || reconStatusFilter !== "ALL" || reconSearch.trim() !== "") && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReconMonthFilter("ALL");
+                          setReconStatusFilter("ALL");
+                          setReconSearch("");
+                        }}
+                        className="text-xs text-primary hover:underline font-medium"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+
                 {/* Table */}
                 <div className="bg-card border border-border rounded-xl overflow-hidden">
                   <div className="overflow-x-auto">
@@ -2240,7 +2423,7 @@ export default function ClientDashboard({ user, dark, setDark, onLogout }: Clien
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border">
-                        {myInvoices.map((inv) => {
+                        {filteredReconInvoices.map((inv) => {
                           const isExpanded = expandedInvoice === inv.id;
                           return (
                             <>
@@ -2249,9 +2432,9 @@ export default function ClientDashboard({ user, dark, setDark, onLogout }: Clien
                                 onClick={() => setExpandedInvoice(isExpanded ? null : inv.id)}
                                 className={`hover:bg-muted/30 cursor-pointer ${isExpanded ? "bg-muted/20" : ""}`}
                               >
-                                <td className="px-4 py-3 font-mono text-primary">{inv.id}</td>
+                                <td className="px-4 py-3 font-mono text-primary">{inv.invoiceNo || inv.invoice_no || inv.id}</td>
                                 <td className="px-4 py-3 font-semibold">{inv.supplier}</td>
-                                <td className="px-4 py-3 text-muted-foreground">{inv.date}</td>
+                                <td className="px-4 py-3 text-muted-foreground">{inv.date || inv.invoiceDate || inv.invoice_date || inv.taxPeriod || "—"}</td>
                                 <td className="px-4 py-3 font-mono font-medium">{inv.total}</td>
                                 <td className="px-4 py-3">
                                   <div className="flex items-center gap-1.5 flex-wrap">
@@ -2354,10 +2537,10 @@ export default function ClientDashboard({ user, dark, setDark, onLogout }: Clien
                             </>
                           );
                         })}
-                        {myInvoices.length === 0 && (
+                        {filteredReconInvoices.length === 0 && (
                           <tr>
                             <td colSpan={7}>
-                              <EmptyState message="No invoices loaded." />
+                              <EmptyState message={myInvoices.length === 0 ? "No invoices loaded." : "No invoices match the selected filters."} />
                             </td>
                           </tr>
                         )}

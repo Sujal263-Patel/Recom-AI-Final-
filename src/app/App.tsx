@@ -181,7 +181,7 @@ async function fetchAllData(onUpdate: () => void, selectedClientId?: string): Pr
 
     // Fetch reports count for notifications
     try {
-      const notifRes = await apiRequest<{ notifications?: any[]; reports?: any[] }>("/api/notifications", { auth: true }).catch(() => apiRequest<{ reports: any[] }>("/api/reports", { auth: true }));
+      const notifRes: { notifications?: any[]; reports?: any[] } = await apiRequest<{ notifications?: any[]; reports?: any[] }>("/api/notifications", { auth: true }).catch(() => apiRequest<{ reports: any[] }>("/api/reports", { auth: true }));
       const items = notifRes.notifications || notifRes.reports || [];
       if (items.length > 0) {
         notifications = items.slice(0, 15).map((r: any, i: number) => ({
@@ -191,16 +191,6 @@ async function fetchAllData(onUpdate: () => void, selectedClientId?: string): Pr
           msg: r.msg || `Report ${r.id} generated`,
           time: r.time || r.created_at || "",
           read: r.read ?? false,
-        }));
-      }
-      /* deprecated reports map */ if (false) {
-        notifications = reportsRes.reports.slice(0, 5).map((r: any, i: number) => ({
-          id: i + 1,
-          type: "info" as const,
-          title: r.name || "Report Ready",
-          msg: `Report ${r.id} generated`,
-          time: r.created_at || "",
-          read: false,
         }));
       }
     } catch { /* reports endpoint may not exist yet */ }
@@ -2672,10 +2662,12 @@ function FraudPage({
   onVerifyDoc,
   selectedClientId,
   initialPeriod,
+  refreshSignal,
 }: {
   onVerifyDoc?: (id: string) => void;
   selectedClientId?: string;
   initialPeriod?: string;
+  refreshSignal?: number;
 }) {
   const [alerts, setAlerts] = useState<any[]>([]);
   const [status, setStatus] = useState("");
@@ -2885,6 +2877,7 @@ function FraudPage({
           reuploadedAt: a.reuploadedAt || a.reuploaded_at || "",
           createdAt: a.createdAt || a.created_at || "",
           isReupload: Boolean(a.isReupload || a.is_reupload || a.reuploadStatus === "reuploaded" || a.reupload_status === "reuploaded"),
+          itcDecision: a.itcDecision || a.itc_decision || null,
           score: riskScoreLabel(a.risk),
           amount: formatCurrency(a.amount),
         })));
@@ -2896,7 +2889,7 @@ function FraudPage({
 
   useEffect(() => {
     loadAlerts();
-  }, [clientId, selectedPeriod]);
+  }, [clientId, selectedPeriod, refreshSignal]);
 
   const runModel = async () => {
     if (!canRun) return;
@@ -3176,13 +3169,35 @@ function FraudPage({
         {filtered.map(alert => (
           <div
             key={alert.id}
-            className={`bg-card border rounded-xl overflow-hidden shadow-sm transition-colors ${alert.status === "false_positive" ? "opacity-60 border-border" : "border-border hover:border-primary/40"}`}
+            className={`bg-card border rounded-xl overflow-hidden shadow-sm transition-colors ${
+              alert.itcDecision?.status === "approved"
+                ? "border-emerald-500/50 bg-emerald-500/[0.03]"
+                : alert.itcDecision?.status === "rejected"
+                  ? "border-red-500/50 bg-red-500/[0.03]"
+                  : alert.status === "false_positive"
+                    ? "opacity-60 border-border"
+                    : "border-border hover:border-primary/40"
+            }`}
           >
             <div className="p-4 space-y-3">
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-start gap-3">
-                  <div className={`mt-0.5 p-2 rounded-lg shrink-0 ${alert.score === "Critical" ? "bg-red-100 dark:bg-red-900/30 text-red-600" : "bg-amber-100 dark:bg-amber-900/30 text-amber-600"}`}>
-                    <ShieldAlert size={15} />
+                  <div className={`mt-0.5 p-2 rounded-lg shrink-0 ${
+                    alert.itcDecision?.status === "approved"
+                      ? "bg-emerald-100 dark:bg-emerald-900/30 text-emerald-600"
+                      : alert.itcDecision?.status === "rejected"
+                        ? "bg-red-100 dark:bg-red-900/30 text-red-600"
+                        : alert.score === "Critical"
+                          ? "bg-red-100 dark:bg-red-900/30 text-red-600"
+                          : "bg-amber-100 dark:bg-amber-900/30 text-amber-600"
+                  }`}>
+                    {alert.itcDecision?.status === "approved" ? (
+                      <CheckCircle2 size={15} />
+                    ) : alert.itcDecision?.status === "rejected" ? (
+                      <XCircle size={15} />
+                    ) : (
+                      <ShieldAlert size={15} />
+                    )}
                   </div>
                   <div>
                     <div className="flex items-center gap-2 flex-wrap mb-1">
@@ -3200,6 +3215,7 @@ function FraudPage({
                       <span className="text-[10px] font-mono text-muted-foreground">#{alert.id}</span>
                       <Badge label={alert.score || "Review"} variant={riskVariant(alert.score)} />
                       {sourceTag(alert.source)}
+                      {alert.itcDecision && <ItcBadge itc={alert.itcDecision} showReason={false} />}
                       {alert.reuploadStatus === "requested" && (
                         <span className="text-[10px] px-2 py-0.5 bg-amber-500/15 text-amber-600 dark:text-amber-400 rounded border border-amber-500/30 font-bold flex items-center gap-1">
                           ⚠️ Re-upload Requested
@@ -3215,6 +3231,12 @@ function FraudPage({
                     </div>
                     <div className="text-sm font-semibold text-foreground">{alert.entity}</div>
                     <div className="text-xs text-muted-foreground mt-0.5 leading-relaxed">{alert.reason}</div>
+                    {alert.itcDecision?.status === "rejected" && alert.itcDecision.reason && (
+                      <div className="text-[11px] text-red-700 dark:text-red-300 bg-red-500/10 border border-red-500/20 rounded-lg px-2.5 py-1 mt-1.5 flex items-center gap-1.5">
+                        <XCircle size={12} className="shrink-0 text-red-500" />
+                        <span><strong>Rejected Reason:</strong> {alert.itcDecision.reason}</span>
+                      </div>
+                    )}
                     {alert.reuploadNote && (
                       <div className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2.5 py-1 mt-1.5 flex items-center gap-1.5">
                         <Info size={12} className="shrink-0 text-amber-500" />
@@ -3359,24 +3381,6 @@ function FraudPage({
                         : "Re-upload"}
                   </span>
                 </button>
-                {alert.status !== "false_positive" && (
-                  <button
-                    type="button"
-                    onClick={() => updateAlertStatus(alert.id, "false_positive")}
-                    className="text-xs border border-border bg-card px-3 py-1.5 rounded-lg hover:bg-muted transition-colors"
-                  >
-                    Mark as Valid
-                  </button>
-                )}
-                {alert.status !== "escalated" && (
-                  <button
-                    type="button"
-                    onClick={() => updateAlertStatus(alert.id, "escalated")}
-                    className="text-xs border border-border bg-card px-3 py-1.5 rounded-lg hover:bg-muted transition-colors"
-                  >
-                    Send for Review
-                  </button>
-                )}
                 {alert.status !== "Open" && (
                   <button
                     type="button"
@@ -3731,28 +3735,6 @@ function CaseSupportingNotesModal({
               </button>
             </div>
           )}
-
-          {/* Quick Actions */}
-          <div className="flex items-center gap-2 flex-wrap pt-1">
-            {caseItem.status !== "false_positive" && (
-              <button
-                type="button"
-                onClick={() => onStatusChange?.(caseItem.id, "false_positive")}
-                className="text-xs border border-border bg-card px-3 py-1.5 rounded-lg hover:bg-muted transition-colors"
-              >
-                Mark as Valid
-              </button>
-            )}
-            {caseItem.status !== "escalated" && (
-              <button
-                type="button"
-                onClick={() => onStatusChange?.(caseItem.id, "escalated")}
-                className="text-xs border border-border bg-card px-3 py-1.5 rounded-lg hover:bg-muted transition-colors"
-              >
-                Send for Review
-              </button>
-            )}
-          </div>
 
           {/* Supporting Notes */}
           <div className="space-y-3 pt-2 border-t border-border">
@@ -5572,6 +5554,7 @@ export default function App() {
   });
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [verifyingDocId, setVerifyingDocId] = useState<string | null>(null);
+  const [fraudRefreshTick, setFraudRefreshTick] = useState(0);
   const [selectedClientId, setSelectedClientId] = useState<string>("ALL");
   const [reconciledPeriod, setReconciledPeriod] = useState<string>("");
   const [, setDataVersion] = useState(0);
@@ -5716,6 +5699,7 @@ export default function App() {
         onVerifyDoc={setVerifyingDocId}
         selectedClientId={selectedClientId}
         initialPeriod={reconciledPeriod}
+        refreshSignal={fraudRefreshTick}
       />
     ),
     graph: <GraphPage />,
@@ -5759,7 +5743,10 @@ export default function App() {
           <DocumentVerificationModal
             documentId={verifyingDocId}
             onClose={() => setVerifyingDocId(null)}
-            onRefresh={() => fetchAllData(forceUpdate)}
+            onRefresh={() => {
+              fetchAllData(forceUpdate);
+              setFraudRefreshTick(t => t + 1);
+            }}
             readOnly={false}
             initialFraudModalOpen={page === "fraud"}
           />

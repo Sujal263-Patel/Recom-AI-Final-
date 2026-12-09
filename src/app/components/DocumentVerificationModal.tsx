@@ -71,6 +71,7 @@ interface VerificationDetails {
   fileName: string;
   category?: "invoice" | "purchase_order" | string;
   fileType?: string;
+  processCount?: number;
   invoiceInfo: {
     invoiceNumber: string;
     invoiceDate: string;
@@ -79,6 +80,7 @@ interface VerificationDetails {
     poNumber: string;
     dueDate: string;
     currency: string;
+    financialYear?: string;
   };
   supplierInfo: {
     supplierName: string;
@@ -97,6 +99,7 @@ interface VerificationDetails {
     billingAddress: string;
     shippingAddress: string;
     placeOfSupply: string;
+    phone?: string;
   };
   productInfo: {
     lineItems: any[];
@@ -123,7 +126,9 @@ interface VerificationDetails {
     fileName?: string;
     fileType?: string;
     rowNumber?: number;
+    rowNumbers?: string;
     invoiceNo?: string;
+    invoiceNumber?: string;
     invoiceDate?: string;
     supplierName?: string;
     supplierGstin?: string;
@@ -2182,40 +2187,6 @@ export default function DocumentVerificationModal({
   const gstrItcIneligibleCount = useMemo(() => {
     return gstrDocuments.filter(d => d.itc_available === false || d.itc_eligible === false).length;
   }, [gstrDocuments]);
-
-  const [reviewerComment, setReviewerComment] = useState("");
-  const [reviewerOutcome, setReviewerOutcome] = useState<string | null>(null);
-  const [sendingReview, setSendingReview] = useState(false);
-  const handleSendForReview = async () => {
-    setSendingReview(true);
-    try {
-      const caseId = data?.caseInfo?.caseId;
-      if (caseId) {
-        await apiRequest(`/api/fraud/alerts/${caseId}`, {
-          method: "PATCH",
-          auth: true,
-          body: JSON.stringify({ status: "escalated" }),
-        });
-      }
-      if (caseId && reviewerComment.trim()) {
-        const formData = new FormData();
-        formData.append("note_text", reviewerComment.trim());
-        await apiRequest(`/api/cases/${caseId}/notes`, {
-          method: "POST",
-          auth: true,
-          body: formData,
-        }).catch(() => {});
-      }
-      setStatusMsg(`✓ Document ${data?.fileName || ""} sent for Tax Officer Review (Escalated)!`);
-      setReviewerOutcome("escalate");
-      onRefresh?.();
-      setTimeout(() => setStatusMsg(""), 4500);
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Failed to send for review.");
-    } finally {
-      setSendingReview(false);
-    }
-  };
   const [rerunning, setRerunning] = useState(false);
   const [hasExtracted, setHasExtracted] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -2307,17 +2278,6 @@ export default function DocumentVerificationModal({
   }, [data]);
 
   const [allPOs, setAllPOs] = useState<any[]>([]);
-  const [gstAbortController, setGstAbortController] = useState<AbortController | null>(null);
-
-  const handleStopVerification = () => {
-    if (gstAbortController) {
-      gstAbortController.abort();
-      setGstAbortController(null);
-    }
-    setGstVerifying(false);
-    setGstVerificationError("Verification cancelled by user.");
-  };
-
   const [allPurchaseRegisters, setAllPurchaseRegisters] = useState<any[]>([]);
 
   const fraudReport = useMemo(() => {
@@ -2451,7 +2411,8 @@ export default function DocumentVerificationModal({
         ...data,
         matchingPurchaseRegister: {
           hasMatch: false
-        }
+        },
+        purchaseRegisterRecord: undefined
       });
       return;
     }
@@ -2494,9 +2455,25 @@ export default function DocumentVerificationModal({
           return "";
         };
 
-        const rowsToScan = Array.isArray(details.csvRows) && details.csvRows.length > 0
+        const rawRows = Array.isArray(details.csvRows) && details.csvRows.length > 0
           ? details.csvRows
           : (Array.isArray(details.lineItems) ? details.lineItems : []);
+
+        const csvCols: string[] = Array.isArray(details.csvColumns) && details.csvColumns.length > 0
+          ? details.csvColumns
+          : (Array.isArray(details.productInfo?.tableHeaders) ? details.productInfo.tableHeaders : []);
+
+        // Backend _file_preview returns csvRows as string[][]; convert array rows to keyed objects using csvColumns
+        const rowsToScan: any[] = rawRows.map((r: any) => {
+          if (Array.isArray(r) && csvCols.length > 0) {
+            const obj: Record<string, any> = {};
+            csvCols.forEach((col, i) => {
+              obj[col] = r[i];
+            });
+            return obj;
+          }
+          return r;
+        });
 
         rowsToScan.forEach((r: any, idx: number) => {
           const rInv = getCellVal(r, ["invoice_number", "invoice_no", "inv_no", "bill_no", "invoice number", "invoice no", "inv no", "invoice_id"]);
@@ -2539,6 +2516,10 @@ export default function DocumentVerificationModal({
 
           if (aggTotal === 0 || (matchedRows.length > 1 && aggTotal < (aggTaxable + aggGst - 1.0))) {
             aggTotal = aggTaxable + aggGst;
+          }
+
+          if (aggGst === 0 && aggTotal > aggTaxable && aggTaxable > 0) {
+            aggGst = Number((aggTotal - aggTaxable).toFixed(2));
           }
 
           if (aggTaxable === 0) {
@@ -2588,64 +2569,6 @@ export default function DocumentVerificationModal({
             }
           });
           setStatusMsg(`✓ Loaded Purchase Register "${selectedPr.fileName || selectedPr.file_name}" (Row #${rowNumsStr})!`);
-        } else if (rowsToScan.length > 0) {
-          const firstRow = rowsToScan[0];
-          const invNoVal = getCellVal(firstRow, ["invoice_number", "invoice_no", "inv_no", "bill_no", "invoice number", "invoice no", "inv no", "invoice_id"]) || "Row #1 Invoice";
-          const rDate = getCellVal(firstRow, ["invoice_date", "date", "invoice date", "inv_date"]) || "—";
-          const rSupp = getCellVal(firstRow, ["supplier_name", "supplier", "vendor_name", "party_name", "supplier name", "party name", "vendor"]) || "Vendor";
-          const rGstin = getCellVal(firstRow, ["supplier_gstin", "gstin", "supplier gstin", "party_gstin", "vendor_gstin", "party gstin"]) || "—";
-          const rowTaxable = parseNumber(getCellVal(firstRow, ["taxable_value", "taxable", "amount", "taxable value", "taxable amount", "subtotal"]));
-          let rowGst = parseNumber(getCellVal(firstRow, ["total_tax", "tax_amount", "gst", "total tax", "tax", "gst amount", "total tax amount"]));
-          if (rowGst === 0) {
-            const cg = parseNumber(getCellVal(firstRow, ["cgst", "cgst amount", "central tax"]));
-            const sg = parseNumber(getCellVal(firstRow, ["sgst", "sgst amount", "state tax"]));
-            const ig = parseNumber(getCellVal(firstRow, ["igst", "igst amount", "integrated tax"]));
-            rowGst = cg + sg + ig;
-          }
-          const rowTot = parseNumber(getCellVal(firstRow, ["invoice_total_amount", "invoice total amount", "total_value", "total", "grand_total", "total value", "grand total", "invoice value", "total line amount"])) || (rowTaxable + rowGst);
-
-          setData({
-            ...data,
-            matchingPurchaseRegister: {
-              hasMatch: true,
-              isUnmatchedDoc: true,
-              uploadId: prUploadId,
-              fileName: selectedPr.fileName || selectedPr.file_name,
-              fileType: "CSV",
-              rowNumber: 1,
-              rowNumbers: "1",
-              invoiceNo: invNoVal,
-              invoiceDate: rDate,
-              supplierName: rSupp,
-              supplierGstin: rGstin,
-              taxable: rowTaxable,
-              gst: rowGst,
-              total: rowTot,
-              rawRow: firstRow,
-              rawData: {
-                id: prUploadId,
-                fileName: selectedPr.fileName || selectedPr.file_name,
-                rowNumber: 1,
-                invoiceNo: invNoVal,
-                invoiceDate: rDate,
-                supplier: rSupp,
-                supplierGstin: rGstin,
-                taxable: rowTaxable,
-                gst: rowGst,
-                total: rowTot
-              }
-            },
-            purchaseRegisterRecord: {
-              invoiceNumber: invNoVal,
-              invoiceDate: rDate,
-              supplierName: rSupp,
-              supplierGstin: rGstin,
-              taxable: rowTaxable,
-              gst: rowGst,
-              total: rowTot
-            }
-          });
-          setStatusMsg(`⚠ Loaded Purchase Register "${selectedPr.fileName || selectedPr.file_name}" (Row #1: ${invNoVal}) — Discrepancies flagged!`);
         } else {
           setData({
             ...data,
@@ -2656,7 +2579,11 @@ export default function DocumentVerificationModal({
             },
             purchaseRegisterRecord: undefined
           });
-          setStatusMsg(`⚠️ Selected file "${selectedPr.fileName || selectedPr.file_name}" contains no records.`);
+          setStatusMsg(
+            rowsToScan.length > 0
+              ? `❌ Invoice "${data.invoiceInfo?.invoiceNumber || data.fileName}" not found in "${selectedPr.fileName || selectedPr.file_name}".`
+              : `⚠️ Selected file "${selectedPr.fileName || selectedPr.file_name}" contains no records.`
+          );
         }
       }
     } catch (err) {
@@ -2818,10 +2745,6 @@ export default function DocumentVerificationModal({
       return;
     }
 
-    const controller = new AbortController();
-    setGstAbortController(controller);
-    const { signal } = controller;
-
     setGstVerifying(true);
     setGstVerificationError("");
     setGstVerificationResult(null);
@@ -2878,32 +2801,27 @@ export default function DocumentVerificationModal({
       setTimeout(() => setStatusMsg(""), 5000);
     };
 
-    // 1. First attempt: via local backend gateway
     try {
       const res = await apiRequest<{ ok: boolean; data?: any; error?: any; gstin?: string }>("/api/gst/verify", {
         method: "POST",
         auth: true,
         body: JSON.stringify({ gstin: g, fy: manualGstYear }),
-        signal: signal,
       });
       if (res && res.ok && res.data) {
         applyVerifiedGstData(g, res.data);
-        setGstAbortController(null);
         return;
       }
+      const errMsg = typeof res?.error === "string" ? res.error : res?.error?.message;
+      setGstVerificationError(errMsg || "GSTIN verification failed. Please check the number and try again.");
     } catch (backendErr: any) {
-      if (backendErr?.name === "AbortError" || signal.aborted) {
-        setGstVerificationError("Verification cancelled by user.");
-        setGstVerifying(false);
-        setGstAbortController(null);
-        return;
-      }
+      setGstVerificationError(
+        backendErr instanceof Error && backendErr.message
+          ? backendErr.message
+          : "Live GST verification is unavailable right now. Please try again later."
+      );
+    } finally {
+      setGstVerifying(false);
     }
-
-    // No browser-side fallback: calling RapidAPI from here would ship the API key to every user.
-    setGstVerificationError("Live GST verification is unavailable right now. Please try again later.");
-    setGstVerifying(false);
-    setGstAbortController(null);
   };
 
   const handleInputChange = (section: keyof VerificationDetails, field: string, value: string) => {
@@ -3218,8 +3136,8 @@ export default function DocumentVerificationModal({
                   ? "bg-slate-950/60 border border-slate-800/80 text-slate-500 placeholder:text-slate-600 focus:border-amber-500/50"
                   : isMissing
                     ? (calmMissing
-                        ? "bg-slate-950/60 border border-slate-800/80 text-slate-300 placeholder:text-slate-400 italic focus:border-amber-500"
-                        : "bg-rose-950/20 border border-rose-500/60 text-rose-300 placeholder:text-rose-400/50 focus:border-rose-400")
+                      ? "bg-slate-950/60 border border-slate-800/80 text-slate-300 placeholder:text-slate-400 italic focus:border-amber-500"
+                      : "bg-rose-950/20 border border-rose-500/60 text-rose-300 placeholder:text-rose-400/50 focus:border-rose-400")
                     : "bg-slate-900 border border-slate-700/80 text-slate-100 disabled:opacity-75 disabled:bg-slate-950 focus:border-amber-500"
               }`}
           />
@@ -3230,7 +3148,7 @@ export default function DocumentVerificationModal({
                 e.stopPropagation();
                 setSelectedField(field);
                 setManualTaxOverrides(prev => ({ ...prev, [field]: true }));
-  
+
               }}
               title="Click to enable manual entry for this tax field"
               className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-amber-400/80 hover:text-amber-300 bg-slate-900/90 border border-slate-700 px-1.5 py-0.5 rounded hover:border-amber-500/50 transition-colors"
@@ -3352,11 +3270,11 @@ export default function DocumentVerificationModal({
                 <button
                   type="button"
                   onClick={(e) => {
-              e.stopPropagation();
+                    e.stopPropagation();
                     setActiveFraudLevel(fraudReport.stoppedLevel || 1);
                     setShowFraudModal(true);
                   }}
-      
+
                   className="flex items-center gap-1.5 text-xs font-bold bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 text-white px-3.5 py-2 rounded-lg transition-all shadow-md shadow-indigo-950/40"
                 >
                   <ShieldCheck size={14} />
@@ -3559,11 +3477,10 @@ export default function DocumentVerificationModal({
                 <button
                   type="button"
                   onClick={() => setPdfViewTab("smart")}
-                  className={`px-2.5 py-1 rounded-md font-medium transition-all flex items-center gap-1.5 ${
-                    pdfViewTab === "smart"
-                      ? "bg-amber-500 text-slate-950 font-bold shadow-sm"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-all flex items-center gap-1.5 ${pdfViewTab === "smart"
+                    ? "bg-amber-500 text-slate-950 font-bold shadow-sm"
+                    : "text-slate-400 hover:text-slate-200"
+                    }`}
                   title="Interactive Document View with live yellow field highlighting"
                 >
                   <Sparkles size={12} />
@@ -3575,11 +3492,10 @@ export default function DocumentVerificationModal({
                 <button
                   type="button"
                   onClick={() => setPdfViewTab("raw")}
-                  className={`px-2.5 py-1 rounded-md font-medium transition-all flex items-center gap-1.5 ${
-                    pdfViewTab === "raw"
-                      ? "bg-amber-500 text-slate-950 font-bold shadow-sm"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-all flex items-center gap-1.5 ${pdfViewTab === "raw"
+                    ? "bg-amber-500 text-slate-950 font-bold shadow-sm"
+                    : "text-slate-400 hover:text-slate-200"
+                    }`}
                   title="View original uploaded PDF or image file binary"
                 >
                   <FileText size={12} />
@@ -3603,7 +3519,7 @@ export default function DocumentVerificationModal({
             onClick={(e) => {
               { if (e.target === e.currentTarget) { setSelectedField(null); } }
             }
-              }
+            }
 
           >
             {isCsvDoc ? (
@@ -3709,19 +3625,18 @@ export default function DocumentVerificationModal({
                 onClick={(e) => {
                   { if (e.target === e.currentTarget) { setSelectedField(null); } }
                 }
-                  }
-    
+                }
+
               >
                 {/* Top Header Banner */}
                 <div className="flex items-start justify-between gap-4 mb-6">
                   <div
                     data-doc-field="supplierName"
                     onClick={() => handleLeftDocFieldClick("supplierName")}
-                    className={`bg-[#1f5f8b] text-white px-5 py-3 rounded-sm font-bold text-base tracking-wide shadow-sm cursor-pointer transition-all ${
-                      selectedField === "supplierName"
-                        ? "ring-4 ring-yellow-400 shadow-lg shadow-yellow-500/30"
-                        : "hover:bg-[#1a5177]"
-                    }`}
+                    className={`bg-[#1f5f8b] text-white px-5 py-3 rounded-sm font-bold text-base tracking-wide shadow-sm cursor-pointer transition-all ${selectedField === "supplierName"
+                      ? "ring-4 ring-yellow-400 shadow-lg shadow-yellow-500/30"
+                      : "hover:bg-[#1a5177]"
+                      }`}
                     title="Click to select Supplier Name"
                   >
                     <span className={getHighlightClass("supplierName")}>
@@ -3752,9 +3667,8 @@ export default function DocumentVerificationModal({
                       </td>
                       <td
                         data-doc-field="supplierName"
-                        className={`p-2 border border-slate-300 w-1/4 cursor-pointer transition-colors ${
-                          selectedField === "supplierName" ? "bg-yellow-100/90 font-bold" : "hover:bg-slate-50"
-                        }`}
+                        className={`p-2 border border-slate-300 w-1/4 cursor-pointer transition-colors ${selectedField === "supplierName" ? "bg-yellow-100/90 font-bold" : "hover:bg-slate-50"
+                          }`}
                         onClick={() => handleLeftDocFieldClick("supplierName")}
                       >
                         <span className={getHighlightClass("supplierName")}>
@@ -3766,9 +3680,8 @@ export default function DocumentVerificationModal({
                       </td>
                       <td
                         data-doc-field="invoiceNumber poNumber"
-                        className={`p-2 border border-slate-300 w-1/4 font-mono font-medium cursor-pointer transition-colors ${
-                          selectedField === "invoiceNumber" || selectedField === "poNumber" ? "bg-yellow-100/90 font-bold" : "hover:bg-slate-50"
-                        }`}
+                        className={`p-2 border border-slate-300 w-1/4 font-mono font-medium cursor-pointer transition-colors ${selectedField === "invoiceNumber" || selectedField === "poNumber" ? "bg-yellow-100/90 font-bold" : "hover:bg-slate-50"
+                          }`}
                         onClick={() => handleLeftDocFieldClick(docViewMode === "PO" ? "poNumber" : "invoiceNumber")}
                       >
                         <span className={getHighlightClass(["invoiceNumber", "poNumber"])}>
@@ -3875,9 +3788,7 @@ export default function DocumentVerificationModal({
                         </td>
                         <td
                           data-doc-field="buyerName"
-                          className={`p-2 border border-slate-300 w-1/4 cursor-pointer transition-colors ${selectedField === "buyerName" ? "bg-yellow-100/90 font-bold" : "hover:bg-slate-50" ? "hover:bg-slate-50" :
-                          selectedField === "supplierName" ? "bg-yellow-100/90 font-bold" : "hover:bg-slate-50"
-                        }`}
+                          className={`p-2 border border-slate-300 w-1/4 cursor-pointer transition-colors ${selectedField === "buyerName" ? "bg-yellow-100/90 font-bold" : "hover:bg-slate-50"}`}
                           onClick={() => handleLeftDocFieldClick("buyerName")}
                         >
                           <span className={getHighlightClass("buyerName")}>
@@ -3980,11 +3891,10 @@ export default function DocumentVerificationModal({
                         <tr
                           key={i}
                           onClick={() => handleLeftDocFieldClick("lineItems")}
-                          className={`cursor-pointer transition-colors ${
-                            selectedField === "lineItems"
-                              ? "bg-yellow-200/90 text-slate-950 font-bold"
-                              : "hover:bg-slate-50"
-                          }`}
+                          className={`cursor-pointer transition-colors ${selectedField === "lineItems"
+                            ? "bg-yellow-200/90 text-slate-950 font-bold"
+                            : "hover:bg-slate-50"
+                            }`}
                         >
                           <td className="p-2 border border-slate-300 text-center text-slate-500 font-sans">{item.sr}</td>
                           <td className="p-2 border border-slate-300 text-left font-sans">{item.description}</td>
@@ -4189,7 +4099,7 @@ export default function DocumentVerificationModal({
                   <button
                     type="button"
                     onClick={(e) => {
-              e.stopPropagation();
+                      e.stopPropagation();
                       const csvContent = resolvedCsvRows.map((r: any) => Array.isArray(r) ? r.join(",") : JSON.stringify(r)).join("\n");
                       const blob = new Blob([resolvedCsvHeaders.join(",") + "\n" + csvContent], { type: "text/csv" });
                       const url = URL.createObjectURL(blob);
@@ -4197,7 +4107,7 @@ export default function DocumentVerificationModal({
                       a.href = url;
                       a.download = `verified_${data.fileName || 'dataset.csv'}`;
                       a.click();
-        
+
                     }}
                     className="w-full p-3.5 bg-slate-900 hover:bg-slate-800/80 border border-slate-800 rounded-xl text-left transition-all group flex items-center justify-between"
                   >
@@ -4261,7 +4171,7 @@ export default function DocumentVerificationModal({
                                         }
                                         handleInputChange("productInfo", "lineItems", newRows as any);
                                       }}
-                          
+
                                       className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] w-full text-slate-100 focus:outline-none focus:border-amber-500"
                                     />
                                   ) : (
@@ -4529,65 +4439,65 @@ export default function DocumentVerificationModal({
             <>
               {/* SECTION 1: Invoice / PO Information */}
               <section className="bg-slate-950/80 border border-slate-800 rounded-xl p-5 space-y-4">
-                <div className={`text-xs font-bold uppercase tracking-wider flex items-center gap-2 border-b border-slate-800/80 pb-2.5 ${docViewMode === "PO" ? "text-sky-400" : "text-amber-400"
+                <div className={`text-xs font-bold uppercase tracking-wider flex items-center gap-2 border-b border-slate-800/80 pb-2.5 ${(docViewMode as string) === "PO" ? "text-sky-400" : "text-amber-400"
                   }`}>
-                  {docViewMode === "PO" ? <ShoppingCart size={15} /> : <FileText size={15} />}
-                  <span>{docViewMode === "PO" ? "1. Purchase Order Information" : "1. Invoice Information"}</span>
+                  {(docViewMode as string) === "PO" ? <ShoppingCart size={15} /> : <FileText size={15} />}
+                  <span>{(docViewMode as string) === "PO" ? "1. Purchase Order Information" : "1. Invoice Information"}</span>
                 </div>
                 <div className="grid grid-cols-2 gap-4">
-                  {renderField(docViewMode === "PO" ? "PO / Order Number" : "Invoice Number", data.invoiceInfo.invoiceNumber || data.invoiceInfo.poNumber, "invoiceInfo", "invoiceNumber", true)}
-                  {renderField(docViewMode === "PO" ? "PO Order Date" : "Invoice Date", data.invoiceInfo.invoiceDate, "invoiceInfo", "invoiceDate", true)}
-                  {renderField(docViewMode === "PO" ? "Order Document Type" : "Invoice Type", data.invoiceInfo.invoiceType || (docViewMode === "PO" ? "Purchase Order" : "Tax Invoice"), "invoiceInfo", "invoiceType")}
-                  {renderField("Document Title", data.invoiceInfo.documentTitle || (docViewMode === "PO" ? "PURCHASE ORDER" : "TAX INVOICE"), "invoiceInfo", "documentTitle")}
+                  {renderField((docViewMode as string) === "PO" ? "PO / Order Number" : "Invoice Number", data.invoiceInfo.invoiceNumber || data.invoiceInfo.poNumber, "invoiceInfo", "invoiceNumber", true)}
+                  {renderField((docViewMode as string) === "PO" ? "PO Order Date" : "Invoice Date", data.invoiceInfo.invoiceDate, "invoiceInfo", "invoiceDate", true)}
+                  {renderField((docViewMode as string) === "PO" ? "Order Document Type" : "Invoice Type", data.invoiceInfo.invoiceType || ((docViewMode as string) === "PO" ? "Purchase Order" : "Tax Invoice"), "invoiceInfo", "invoiceType")}
+                  {renderField("Document Title", data.invoiceInfo.documentTitle || ((docViewMode as string) === "PO" ? "PURCHASE ORDER" : "TAX INVOICE"), "invoiceInfo", "documentTitle")}
                   {renderField("PO Reference Number", data.invoiceInfo.poNumber || data.invoiceInfo.invoiceNumber, "invoiceInfo", "poNumber")}
-                  {renderField(docViewMode === "PO" ? "Delivery / Due Date" : "Due Date", data.invoiceInfo.dueDate, "invoiceInfo", "dueDate")}
+                  {renderField((docViewMode as string) === "PO" ? "Delivery / Due Date" : "Due Date", data.invoiceInfo.dueDate, "invoiceInfo", "dueDate")}
                   {renderField("Currency", data.invoiceInfo.currency || "INR (₹)", "invoiceInfo", "currency", false, true)}
                 </div>
               </section>
 
               {/* SECTION 2: Supplier / Vendor Information */}
               <section className="bg-slate-950/80 border border-slate-800 rounded-xl p-5 space-y-4">
-                <div className={`text-xs font-bold uppercase tracking-wider flex items-center gap-2 border-b border-slate-800/80 pb-2.5 ${docViewMode === "PO" ? "text-sky-400" : "text-amber-400"
+                <div className={`text-xs font-bold uppercase tracking-wider flex items-center gap-2 border-b border-slate-800/80 pb-2.5 ${(docViewMode as string) === "PO" ? "text-sky-400" : "text-amber-400"
                   }`}>
                   <Building2 size={15} />
-                  <span>{docViewMode === "PO" ? "2. Vendor / Supplier Information" : "2. Supplier Information"}</span>
+                  <span>{(docViewMode as string) === "PO" ? "2. Vendor / Supplier Information" : "2. Supplier Information"}</span>
                 </div>
                 <div className="grid grid-cols-2 gap-4">
-                  {renderField(docViewMode === "PO" ? "Vendor Legal Name" : "Supplier Name", data.supplierInfo.supplierName, "supplierInfo", "supplierName")}
-                  {renderField(docViewMode === "PO" ? "Vendor GSTIN" : "Supplier GSTIN", data.supplierInfo.supplierGstin, "supplierInfo", "supplierGstin", true)}
-                  {renderField(docViewMode === "PO" ? "Vendor Address" : "Supplier Address", data.supplierInfo.supplierAddress, "supplierInfo", "supplierAddress", false, true)}
-                  {renderField(docViewMode === "PO" ? "Vendor State" : "Supplier State", data.supplierInfo.supplierState, "supplierInfo", "supplierState")}
-                  {renderField(docViewMode === "PO" ? "Vendor City" : "Supplier City", data.supplierInfo.supplierCity, "supplierInfo", "supplierCity")}
-                  {renderField(docViewMode === "PO" ? "Vendor PIN Code" : "Supplier PIN Code", data.supplierInfo.supplierPin, "supplierInfo", "supplierPin", true)}
-                  {renderField(docViewMode === "PO" ? "Vendor Phone" : "Supplier Phone", data.supplierInfo.supplierPhone, "supplierInfo", "supplierPhone")}
-                  {renderField(docViewMode === "PO" ? "Vendor Email" : "Supplier Email", data.supplierInfo.supplierEmail, "supplierInfo", "supplierEmail", false, true)}
+                  {renderField((docViewMode as string) === "PO" ? "Vendor Legal Name" : "Supplier Name", data.supplierInfo.supplierName, "supplierInfo", "supplierName")}
+                  {renderField((docViewMode as string) === "PO" ? "Vendor GSTIN" : "Supplier GSTIN", data.supplierInfo.supplierGstin, "supplierInfo", "supplierGstin", true)}
+                  {renderField((docViewMode as string) === "PO" ? "Vendor Address" : "Supplier Address", data.supplierInfo.supplierAddress, "supplierInfo", "supplierAddress", false, true)}
+                  {renderField((docViewMode as string) === "PO" ? "Vendor State" : "Supplier State", data.supplierInfo.supplierState, "supplierInfo", "supplierState")}
+                  {renderField((docViewMode as string) === "PO" ? "Vendor City" : "Supplier City", data.supplierInfo.supplierCity, "supplierInfo", "supplierCity")}
+                  {renderField((docViewMode as string) === "PO" ? "Vendor PIN Code" : "Supplier PIN Code", data.supplierInfo.supplierPin, "supplierInfo", "supplierPin", true)}
+                  {renderField((docViewMode as string) === "PO" ? "Vendor Phone" : "Supplier Phone", data.supplierInfo.supplierPhone, "supplierInfo", "supplierPhone")}
+                  {renderField((docViewMode as string) === "PO" ? "Vendor Email" : "Supplier Email", data.supplierInfo.supplierEmail, "supplierInfo", "supplierEmail", false, true)}
                 </div>
               </section>
 
               {/* SECTION 3: Buyer / Ordering Entity Information */}
               <section className="bg-slate-950/80 border border-slate-800 rounded-xl p-5 space-y-4">
-                <div className={`text-xs font-bold uppercase tracking-wider flex items-center gap-2 border-b border-slate-800/80 pb-2.5 ${docViewMode === "PO" ? "text-sky-400" : "text-amber-400"
+                <div className={`text-xs font-bold uppercase tracking-wider flex items-center gap-2 border-b border-slate-800/80 pb-2.5 ${(docViewMode as string) === "PO" ? "text-sky-400" : "text-amber-400"
                   }`}>
                   <UserCheck size={15} />
-                  <span>{docViewMode === "PO" ? "3. Buyer / Ordering Organization" : "3. Buyer Information"}</span>
+                  <span>{(docViewMode as string) === "PO" ? "3. Buyer / Ordering Organization" : "3. Buyer Information"}</span>
                 </div>
                 <div className="grid grid-cols-2 gap-4">
-                  {renderField(docViewMode === "PO" ? "Ordering Company Name" : "Buyer Name", data.buyerInfo.buyerName, "buyerInfo", "buyerName")}
-                  {renderField(docViewMode === "PO" ? "Buyer GSTIN" : "Buyer GSTIN", data.buyerInfo.buyerGstin, "buyerInfo", "buyerGstin", true)}
-                  {renderField(docViewMode === "PO" ? "Buyer State" : "Buyer State", data.buyerInfo.buyerState, "buyerInfo", "buyerState")}
-                  {renderField(docViewMode === "PO" ? "Place of Delivery / Supply" : "Place of Supply", data.buyerInfo.placeOfSupply, "buyerInfo", "placeOfSupply")}
+                  {renderField((docViewMode as string) === "PO" ? "Ordering Company Name" : "Buyer Name", data.buyerInfo.buyerName, "buyerInfo", "buyerName")}
+                  {renderField((docViewMode as string) === "PO" ? "Buyer GSTIN" : "Buyer GSTIN", data.buyerInfo.buyerGstin, "buyerInfo", "buyerGstin", true)}
+                  {renderField((docViewMode as string) === "PO" ? "Buyer State" : "Buyer State", data.buyerInfo.buyerState, "buyerInfo", "buyerState")}
+                  {renderField((docViewMode as string) === "PO" ? "Place of Delivery / Supply" : "Place of Supply", data.buyerInfo.placeOfSupply, "buyerInfo", "placeOfSupply")}
                   {renderField("Billing Address", data.buyerInfo.billingAddress, "buyerInfo", "billingAddress", false, true)}
-                  {renderField(docViewMode === "PO" ? "Shipping / Delivery Address" : "Shipping Address", data.buyerInfo.shippingAddress, "buyerInfo", "shippingAddress", false, true)}
+                  {renderField((docViewMode as string) === "PO" ? "Shipping / Delivery Address" : "Shipping Address", data.buyerInfo.shippingAddress, "buyerInfo", "shippingAddress", false, true)}
                 </div>
               </section>
 
               {/* SECTION 4: Product / Line Items Information */}
               <section data-form-field="lineItems" id="form-field-lineItems" className="bg-slate-950/80 border border-slate-800 rounded-xl p-5 space-y-4">
-                <div className={`text-xs font-bold uppercase tracking-wider flex items-center justify-between border-b border-slate-800/80 pb-2.5 ${docViewMode === "PO" ? "text-sky-400" : "text-amber-400"
+                <div className={`text-xs font-bold uppercase tracking-wider flex items-center justify-between border-b border-slate-800/80 pb-2.5 ${(docViewMode as string) === "PO" ? "text-sky-400" : "text-amber-400"
                   }`}>
                   <span className="flex items-center gap-2">
                     <Package size={15} />
-                    <span>{docViewMode === "PO" ? "4. Purchase Order Line Items" : "4. Product / Item Information"}</span>
+                    <span>{(docViewMode as string) === "PO" ? "4. Purchase Order Line Items" : "4. Product / Item Information"}</span>
                   </span>
                   <span className="text-[11px] text-slate-400 font-mono">{(data.productInfo.lineItems || []).length} Item(s)</span>
                 </div>
@@ -4747,9 +4657,8 @@ export default function DocumentVerificationModal({
                             <tr
                               key={idx}
                               onClick={() => setSelectedField("lineItems")}
-                              className={`transition-colors cursor-pointer ${
-                                selectedField === "lineItems" ? "bg-amber-500/15 ring-1 ring-amber-400" : "hover:bg-slate-800/40"
-                              }`}
+                              className={`transition-colors cursor-pointer ${selectedField === "lineItems" ? "bg-amber-500/15 ring-1 ring-amber-400" : "hover:bg-slate-800/40"
+                                }`}
                             >
                               {row.map((cell: any, cidx: number) => {
                                 const isGstCol = cidx === 6;
@@ -4766,7 +4675,7 @@ export default function DocumentVerificationModal({
                                           e.stopPropagation();
                                           setSelectedField("lineItems");
                                         }}
-                            
+
                                         onChange={e => {
                                           const val = e.target.value;
                                           const newItems = (data.productInfo.lineItems || []).map((r: any, rI: number) => {
@@ -4777,7 +4686,7 @@ export default function DocumentVerificationModal({
                                             return currentArr;
                                           });
                                           handleInputChange("productInfo", "lineItems", newItems as any);
-                            
+
                                         }}
                                         className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] w-full text-slate-100 focus:outline-none focus:border-amber-500 font-mono"
                                       />
@@ -4809,9 +4718,9 @@ export default function DocumentVerificationModal({
                 </div>
 
                 <div className="grid grid-cols-2 gap-4 pt-2">
-                  {renderField(docViewMode === "PO" ? "PO Subtotal" : "Subtotal", data.productInfo.subtotal, "productInfo", "subtotal", true)}
-                  {renderField(docViewMode === "PO" ? "PO Taxable Value" : "Taxable Amount", data.productInfo.taxableAmount, "productInfo", "taxableAmount", true)}
-                  {renderField(docViewMode === "PO" ? "PO Grand Total" : "Grand Total", data.productInfo.grandTotal, "productInfo", "grandTotal", true)}
+                  {renderField((docViewMode as string) === "PO" ? "PO Subtotal" : "Subtotal", data.productInfo.subtotal, "productInfo", "subtotal", true)}
+                  {renderField((docViewMode as string) === "PO" ? "PO Taxable Value" : "Taxable Amount", data.productInfo.taxableAmount, "productInfo", "taxableAmount", true)}
+                  {renderField((docViewMode as string) === "PO" ? "PO Grand Total" : "Grand Total", data.productInfo.grandTotal, "productInfo", "grandTotal", true)}
                   {renderField("Total In Words", data.productInfo.totalInWords, "productInfo", "totalInWords")}
                 </div>
               </section>
@@ -4877,10 +4786,10 @@ export default function DocumentVerificationModal({
 
                 return (
                   <section className="bg-slate-950/80 border border-slate-800 rounded-xl p-5 space-y-4">
-                    <div className={`text-xs font-bold uppercase tracking-wider flex items-center gap-2 border-b border-slate-800/80 pb-2.5 ${docViewMode === "PO" ? "text-sky-400" : "text-amber-400"
+                    <div className={`text-xs font-bold uppercase tracking-wider flex items-center gap-2 border-b border-slate-800/80 pb-2.5 ${(docViewMode as string) === "PO" ? "text-sky-400" : "text-amber-400"
                       }`}>
                       <Receipt size={15} />
-                      <span>{docViewMode === "PO" ? "5. Estimated Tax Breakdown (PO)" : "5. Tax Information"}</span>
+                      <span>{(docViewMode as string) === "PO" ? "5. Estimated Tax Breakdown (PO)" : "5. Tax Information"}</span>
                     </div>
                     <div className="grid grid-cols-2 gap-4">
                       {renderField("CGST Rate", data.taxInfo.cgstRate, "taxInfo", "cgstRate", true, false, disableCgstSgst, isMixedRateInvoice ? "Mixed rates (see line items)" : undefined, isMixedRateInvoice)}
@@ -5136,7 +5045,7 @@ export default function DocumentVerificationModal({
                       taxable: `₹${parseNumber(data.productInfo?.taxableAmount).toLocaleString("en-IN", { minimumFractionDigits: 2 })}`,
                       gst: `₹${parseNumber(data.taxInfo?.totalTaxAmount).toLocaleString("en-IN", { minimumFractionDigits: 2 })}`,
                       total: `₹${parseNumber(data.productInfo?.grandTotal).toLocaleString("en-IN", { minimumFractionDigits: 2 })}`,
-        
+
                     }}
                     levels={fraudReport.levels.map(l => ({
                       levelNumber: l.levelNumber,
@@ -5153,7 +5062,7 @@ export default function DocumentVerificationModal({
                       if (fresh?.details) setData(fresh.details);
                       onRefresh?.();
                     }}
-        
+
                   />
                 </div>
               )}
@@ -5330,34 +5239,31 @@ export default function DocumentVerificationModal({
                               if (val.length === 15) {
                                 handleCheckGstin(val);
                               }
-                
+
                             }}
                             placeholder="Enter 15-digit GSTIN"
                             className="w-full bg-[#0D1424] border border-[#1E293B] focus:border-sky-500 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 uppercase tracking-wider focus:outline-none"
                           />
                         </div>
 
-                        {gstVerifying ? (
-                          <button
-                            type="button"
-
-                            onClick={handleStopVerification}
-                            className="w-full sm:w-auto px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold rounded-lg shadow-md flex items-center justify-center gap-1.5 transition-all"
-                          >
-                            <XCircle size={13} className="animate-pulse" />
-                            <span>Stop Verification</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-
-                            onClick={() => handleCheckGstin()}
-                            className="w-full sm:w-auto px-4 py-2 bg-gradient-to-r from-sky-600 via-blue-600 to-indigo-600 hover:from-sky-500 hover:to-blue-500 text-white text-xs font-bold rounded-lg shadow-md shadow-sky-950/40 flex items-center justify-center gap-1.5 transition-all"
-                          >
-                            <Search size={13} />
-                            <span>Check GSTIN</span>
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          disabled={gstVerifying}
+                          onClick={() => handleCheckGstin()}
+                          className="w-full sm:w-auto px-4 py-2 bg-gradient-to-r from-sky-600 via-blue-600 to-indigo-600 hover:from-sky-500 hover:to-blue-500 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-bold rounded-lg shadow-md shadow-sky-950/40 flex items-center justify-center gap-1.5 transition-all"
+                        >
+                          {gstVerifying ? (
+                            <>
+                              <Loader2 size={13} className="animate-spin" />
+                              <span>Verifying...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Search size={13} />
+                              <span>Check GSTIN</span>
+                            </>
+                          )}
+                        </button>
                       </div>
 
                       {/* Quick Fill Buttons for Tax Officer */}
@@ -5597,15 +5503,25 @@ export default function DocumentVerificationModal({
                         <div className="w-full sm:w-72">
                           <select
                             onChange={(e) => handleSelectPurchaseRegister(e.target.value)}
-                            value={data.matchingPurchaseRegister?.uploadId || ""}
+                            value={
+                              data.matchingPurchaseRegister?.uploadId ||
+                              allPurchaseRegisters.find(
+                                (p) => (p.fileName || p.file_name) === (data.matchingPurchaseRegister?.fileName || data.sourceBatchFile)
+                              )?.id ||
+                              allPurchaseRegisters[0]?.id ||
+                              ""
+                            }
                             className="w-full bg-[#090D18] border border-slate-700 focus:border-indigo-500 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none"
                           >
-                            <option value="">-- All Uploaded Purchase Registers --</option>
-                            {allPurchaseRegisters.map((pr) => (
-                              <option key={pr.id} value={pr.id}>
-                                {pr.fileName || pr.file_name} ({pr.uploadedAt ? new Date(pr.uploadedAt).toLocaleDateString() : "Uploaded PR"})
-                              </option>
-                            ))}
+                            {allPurchaseRegisters.length === 0 ? (
+                              <option value="">No Purchase Register uploaded</option>
+                            ) : (
+                              allPurchaseRegisters.map((pr) => (
+                                <option key={pr.id} value={pr.id}>
+                                  {pr.fileName || pr.file_name} ({pr.uploadedAt ? new Date(pr.uploadedAt).toLocaleDateString() : "Uploaded PR"})
+                                </option>
+                              ))
+                            )}
                           </select>
                         </div>
                       </div>
@@ -5988,100 +5904,6 @@ export default function DocumentVerificationModal({
                       </div>
                     </div>
 
-                  </div>
-
-                  {/* Reviewer Decision & Action Bar */}
-                  <div className="pt-5 border-t border-[#1E293B] space-y-3">
-                    <div className="text-xs font-black uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                      <UserCheck size={13} className="text-sky-400" />
-                      <span>Reviewer Decision</span>
-                    </div>
-                    <textarea
-                      rows={2}
-                      value={reviewerComment}
-                      onChange={e => setReviewerComment(e.target.value)}
-                      placeholder="Add reviewer notes, clarification, or audit summary..."
-                      className="w-full bg-[#090D18] border border-[#1E293B] focus:border-sky-600 rounded-xl p-2.5 text-[11px] text-slate-200 placeholder-slate-500 font-mono focus:outline-none resize-none"
-                    />
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setReviewerOutcome("false_positive")}
-                        className={`px-3 py-1.5 text-[11px] font-bold rounded-lg border transition-colors ${reviewerOutcome === "false_positive"
-                          ? "bg-slate-600 text-white border-slate-400"
-                          : "bg-[#090D18] text-slate-300 border-[#1E293B] hover:border-slate-500"
-                          }`}
-                      >
-                        Mark as Valid
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setReviewerOutcome("data_error")}
-                        className={`px-3 py-1.5 text-[11px] font-bold rounded-lg border transition-colors ${reviewerOutcome === "data_error"
-                          ? "bg-sky-700 text-white border-sky-400"
-                          : "bg-[#090D18] text-sky-400 border-sky-900/50 hover:border-sky-600"
-                          }`}
-                      >
-                        Data Entry Error
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setReviewerOutcome("needs_docs")}
-                        className={`px-3 py-1.5 text-[11px] font-bold rounded-lg border transition-colors ${reviewerOutcome === "needs_docs"
-                          ? "bg-amber-600 text-white border-amber-400"
-                          : "bg-[#090D18] text-amber-400 border-amber-900/50 hover:border-amber-600"
-                          }`}
-                      >
-                        Requires Supporting Docs
-                      </button>
-                      <button
-                        type="button"
-                        disabled={sendingReview}
-                        onClick={handleSendForReview}
-                        className={`px-3 py-1.5 text-[11px] font-bold rounded-lg border transition-colors ${reviewerOutcome === "escalate"
-                          ? "bg-rose-700 text-white border-rose-400"
-                          : "bg-[#090D18] text-rose-400 border-rose-900/50 hover:border-rose-600"
-                          }`}
-                      >
-                        {sendingReview ? "Sending..." : "Send for Review"}
-                      </button>
-                    </div>
-                    <div className="flex items-center justify-end gap-3 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => setShowFraudModal(false)}
-                        className="px-4 py-2 text-xs font-bold bg-[#1E293B] hover:bg-slate-700 text-slate-200 rounded-xl transition-colors"
-                      >
-                        Close Report
-                      </button>
-                      {fraudReport.totalRiskScore > 0 ? (
-                        <button
-                          type="button"
-
-                          onClick={(e) => {
-              e.stopPropagation();
-                            handleSendForReview();
-                            setShowFraudModal(false);
-              
-                          }}
-                          className="px-4 py-2 text-xs font-bold bg-amber-600 hover:bg-amber-500 text-white rounded-xl transition-colors shadow-lg shadow-amber-950/40"
-                        >
-                          Flag for Tax Audit
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-              e.stopPropagation();
-                          setStatusMsg(`✓ Fraud inspection cleared for ${data.fileName}: 0 statutory anomalies${reviewerComment ? " — Note: " + reviewerComment.slice(0, 60) : ""}.`);
-                          setShowFraudModal(false);
-            
-                        }}
-                        className="px-4 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl transition-colors shadow-lg shadow-emerald-950/40"
-                      >
-                        Approve & Clear Risk
-                      </button>
-                    </div>
                   </div>
                 </div>
               </div>
