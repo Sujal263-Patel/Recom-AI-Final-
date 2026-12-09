@@ -27,3 +27,18 @@ docs/*.pdf
 *.doc
 ~$*
 
+# Tests and caches
+tests/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Logs and OS files
+*.log
+.DS_Store
+Thumbs.db
+
+# IDE configurations
+.vscode/
+.idea/
+
