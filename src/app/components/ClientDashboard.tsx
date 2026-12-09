@@ -126,7 +126,6 @@ export default function ClientDashboard({ user, dark, setDark, onLogout }: Clien
     apiRequest<{ profile: any }>("/api/client/profile", { auth: true })
       .then(res => {
         setClientId(res.profile?.clientId || null);
-        setNeedsCaSelection(false);
         if (res.profile?.ca) {
           setCurrentUser(prev => ({
             ...prev,
@@ -732,10 +731,6 @@ export default function ClientDashboard({ user, dark, setDark, onLogout }: Clien
   };
 
   const uploadDocument = async (file: File, overwriteUploadId?: string) => {
-    if (false && needsCaSelection) {
-      setUploadStatus("Please select your Tax Officer before uploading documents.");
-      return;
-    }
     const cat = uploadCategory;
     const catLabel = getCategoryLabel(cat);
     setIsUploading(true);

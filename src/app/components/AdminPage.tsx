@@ -307,7 +307,7 @@ export default function AdminPage({ onSelectClient, onNavigate, onInspectClient 
         `/api/admin/users/${selectedUserForManage.id}/status`,
         {
           method: "PUT",
-          body: { status: statusToSet },
+          body: JSON.stringify({ status: statusToSet }),
           auth: true,
         }
       );
